@@ -49,8 +49,8 @@ PAD_BASE = 94     # pickup pads: 4 slots x 6, dims 94-117
 MATCH_BASE = 118  # match, dims 118-121
 TICK = 121        # tick dim (MATCH_BASE + 3)
 EVENT_BASE = 122  # last-tick events, dims 122-127
-NODE_BIN = (shutil.which("node") or "/opt/homebrew/bin/node"
-            or "/usr/local/bin/node")
+NODE_BIN = (os.environ.get("ROBOTARENA_NODE") or shutil.which("node")
+            or "/opt/homebrew/bin/node" or "/usr/local/bin/node")
 _BRIDGE_REL = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                            "bridge", "dist", "bridge.mjs")
 
