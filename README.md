@@ -81,8 +81,11 @@ Full run: `./scripts/train.sh` (10M steps per `configs/ppo_1v1.yaml`).
 Resume: `./scripts/train.sh --resume runs/<run> --timesteps 20000000`.
 
 Evaluate: `.venv/bin/python -m rl.evaluate --model runs/<run>/model.zip`
-Export a browser-ready robot: `.venv/bin/python -m rl.export_ts --model runs/<run>/model.zip --out export/rl_bot`
+Export a browser-ready robot (exports are build outputs, not committed —
+regenerate from a current 516-dim pluto checkpoint): `.venv/bin/python -m rl.export_ts --model runs/<run>/model.zip --out export/rl_bot`
 (copy `export/rl_bot.ts` into the game's `src/robots/` and register it).
+The export must come from a 516-dim checkpoint (`rl/env.py` `OBS_DIM`);
+`export/rl_bot*` is gitignored.
 
 ## Environment variables
 

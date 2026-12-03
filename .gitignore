@@ -6,3 +6,6 @@ bridge/dist/bridge.gen.ts
 *.mjs.map
 .DS_Store
 bridge/dist/
+# Policy exports are build outputs, regenerated on demand via
+# `python -m rl.export_ts` from a current 516-dim pluto checkpoint.
+export/rl_bot*
