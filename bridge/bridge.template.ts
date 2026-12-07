@@ -274,6 +274,9 @@ function normalizeObs(w: PolicyWeights, obs: number[]): number[] {
 }
 
 function mlpForward(w: PolicyWeights, obs: number[]): number[] {
+    if (w.activation !== 'tanh' && w.activation !== 'relu') {
+        throw new Error(`unknown activation: ${w.activation} (expected 'tanh' or 'relu')`);
+    }
     let x = obs;
     for (let li = 0; li < w.layers.length; li += 1) {
         const { W, b } = w.layers[li];
