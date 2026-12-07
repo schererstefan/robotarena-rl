@@ -9,7 +9,9 @@ on:
   pull_request:
     branches: [pluto-upgrade, main]
   push:
-    branches: [pluto-upgrade]
+    branches: [pluto-upgrade, main]
+  schedule:
+    - cron: "0 9 * * 1"
 
 permissions:
   contents: read
