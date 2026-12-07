@@ -64,6 +64,10 @@ def normalize_obs(obs: np.ndarray, norm: dict | None) -> np.ndarray:
 
 def extract_weights(model: PPO, activation: str = "tanh",
                     norm: dict | None = None) -> dict:
+    if activation not in {"tanh", "relu"}:
+        raise ValueError(
+            f"unknown activation: {activation!r} (expected 'tanh' or 'relu')"
+        )
     policy = model.policy
     layers = []
     for mod in policy.mlp_extractor.policy_net:
@@ -112,7 +116,11 @@ def norm_from_vecnormalize(venv) -> dict | None:
 def numpy_forward(weights: dict, obs: np.ndarray) -> np.ndarray:
     x = normalize_obs(obs, weights.get("norm"))
     layers = weights["layers"]
-    act = weights["activation"]
+    act = weights.get("activation")
+    if act not in {"tanh", "relu"}:
+        raise ValueError(
+            f"unknown activation: {act!r} (expected 'tanh' or 'relu')"
+        )
     for i, layer in enumerate(layers):
         W = np.asarray(layer["W"], dtype=np.float64)
         b = np.asarray(layer["b"], dtype=np.float64)
@@ -363,6 +371,9 @@ function normalizeObs(obs: number[]): number[] {{
 }}
 
 function mlp(obs: number[]): number[] {{
+    if (ACT !== 'tanh' && ACT !== 'relu') {{
+        throw new Error(`unknown activation: ${{ACT}} (expected 'tanh' or 'relu')`);
+    }}
     const act = ACT === 'tanh' ? Math.tanh : (v: number): number => Math.max(0, v);
     let x = obs;
     for (let li = 0; li < LAYERS.length; li += 1) {{

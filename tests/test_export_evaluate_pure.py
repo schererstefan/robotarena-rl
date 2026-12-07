@@ -171,9 +171,19 @@ def test_numpy_forward_hidden_activation_tanh_vs_relu():
     # negative hidden unit is zeroed, the positive one passes through.
     out_relu = numpy_forward(_weights(layers, activation="relu"), obs)
     np.testing.assert_allclose(out_relu, [0.0 + 2.0], rtol=1e-12)
-    out_other = numpy_forward(_weights(layers, activation="anything"), obs)
-    np.testing.assert_allclose(out_other, out_relu, rtol=1e-12)
     assert out_tanh[0] != pytest.approx(out_relu[0])
+    with pytest.raises(ValueError):
+        numpy_forward(_weights(layers, activation="anything"), obs)
+
+
+def test_numpy_forward_unknown_activation_raises():
+    layers = [
+        {"W": [[1.0, 0.0], [0.0, 1.0]], "b": [0.0, 0.0]},
+        {"W": [[1.0, 1.0]], "b": [0.0]},
+    ]
+    obs = np.array([0.0, 0.0])
+    with pytest.raises(ValueError):
+        numpy_forward(_weights(layers, activation="anything"), obs)
 
 
 def test_numpy_forward_single_layer_no_activation():
