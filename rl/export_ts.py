@@ -13,22 +13,35 @@ The final layer is the action head (no activation); all earlier layers use
 the configured activation. Consumers MUST normalize raw obs with `norm`
 before the forward pass (see bridge normalizeObs / robot template).
 
+The weights JSON also carries a "provenance" dict (model and
+VecNormalize paths actually used, bandit path and default strategy
+arm, export timestamp); consumers ignore unknown keys.
+
+VecNormalize pairing (rl/checkpoint.py): by default the stats paired
+with the checkpoint are used -- model.zip -> vecnormalize.pkl,
+best_roster.zip -> best_roster_vecnormalize.pkl, anchor_model.zip ->
+anchor_vecnormalize.pkl. A missing paired file fails fast unless
+--allow-missing-vecnormalize is given.
+
 Usage:
     python -m rl.export_ts --model runs/<run>/model.zip --out export/rl_bot
-    # writes export/rl_bot_weights.json + export/rl_bot.ts, then verifies
+    # verifies, then writes export/rl_bot_weights.json + export/rl_bot.ts
 """
 from __future__ import annotations
 
 import argparse
+import datetime
 import json
 import os
 import subprocess
+import tempfile
 
 import numpy as np
 import torch as th
 from stable_baselines3 import PPO
 from stable_baselines3.common.vec_env import VecNormalize
 
+from .checkpoint import resolve_vecnormalize  # re-exported for tests/callers
 from .env import (
     ACTION_DIMS, BULLET_BASE, EVENT_BASE, FOE_BASE, FRAME_DIM,
     FRAME_STACK, MATCH_BASE, N_STRATS, OBS_DIM, PAD_BASE, TICK,
@@ -38,9 +51,19 @@ from .safe_pickle import load_vecnormalize_stats
 
 
 def load_norm(vecnormalize_path: str | None) -> dict | None:
-    """Read VecNormalize obs stats from a .pkl into a JSON-able dict."""
-    if not vecnormalize_path or not os.path.exists(vecnormalize_path):
+    """Read VecNormalize obs stats from a .pkl into a JSON-able dict.
+
+    ``None`` (or empty) means "no normalization, on purpose" and
+    returns ``None``. A non-None path that does not exist raises
+    ``FileNotFoundError`` instead of silently returning ``None`` --
+    a caller that named a file must not get raw observations.
+    """
+    if not vecnormalize_path:
         return None
+    if not os.path.exists(vecnormalize_path):
+        raise FileNotFoundError(
+            f"VecNormalize file does not exist: {vecnormalize_path}"
+        )
     # Restricted unpickler: a vecnormalize.pkl is executable pickle;
     # only its obs stats are needed here. See rl/safe_pickle.py.
     stats = load_vecnormalize_stats(vecnormalize_path)
@@ -64,6 +87,10 @@ def normalize_obs(obs: np.ndarray, norm: dict | None) -> np.ndarray:
 
 def extract_weights(model: PPO, activation: str = "tanh",
                     norm: dict | None = None) -> dict:
+    if activation not in {"tanh", "relu"}:
+        raise ValueError(
+            f"unknown activation: {activation!r} (expected 'tanh' or 'relu')"
+        )
     policy = model.policy
     layers = []
     for mod in policy.mlp_extractor.policy_net:
@@ -112,7 +139,11 @@ def norm_from_vecnormalize(venv) -> dict | None:
 def numpy_forward(weights: dict, obs: np.ndarray) -> np.ndarray:
     x = normalize_obs(obs, weights.get("norm"))
     layers = weights["layers"]
-    act = weights["activation"]
+    act = weights.get("activation")
+    if act not in {"tanh", "relu"}:
+        raise ValueError(
+            f"unknown activation: {act!r} (expected 'tanh' or 'relu')"
+        )
     for i, layer in enumerate(layers):
         W = np.asarray(layer["W"], dtype=np.float64)
         b = np.asarray(layer["b"], dtype=np.float64)
@@ -324,8 +355,8 @@ ROBOT_TEMPLATE = """// Exported RobotArena RL policy — drop into src/robots/ a
 import type {{ Intent, RobotController, RobotMeta, SenseState }} from '../sim/types';
 
 export const meta: RobotMeta = {{
-    id: '__ROBOT_ID__',
-    name: '__ROBOT_NAME__',
+    id: __ROBOT_ID__,
+    name: __ROBOT_NAME__,
     author: 'robotarena-rl',
     version: '1.0.0',
     description: 'PPO policy trained with league self-play.',
@@ -363,6 +394,9 @@ function normalizeObs(obs: number[]): number[] {{
 }}
 
 function mlp(obs: number[]): number[] {{
+    if (ACT !== 'tanh' && ACT !== 'relu') {{
+        throw new Error(`unknown activation: ${{ACT}} (expected 'tanh' or 'relu')`);
+    }}
     const act = ACT === 'tanh' ? Math.tanh : (v: number): number => Math.max(0, v);
     let x = obs;
     for (let li = 0; li < LAYERS.length; li += 1) {{
@@ -422,6 +456,155 @@ export function create(): RobotController {{
 """
 
 
+def _single_quoted_ts(value: str) -> str:
+    """Serialize a string as a single-quoted TS string literal.
+
+    The JSON escapes for backslash, double quote and control or
+    non-ASCII characters are all valid inside a TS single-quoted
+    literal; escaping the single quote on top of them means the
+    result can never terminate the literal early.
+    """
+    return "'" + json.dumps(value)[1:-1].replace("'", "\\'") + "'"
+
+
+def build_robot_source(weights: dict, robot_id: str, robot_name: str,
+                       loadout_obj, default_strat: int, builder: str) -> str:
+    """Fill ROBOT_TEMPLATE; operator strings are serialized, never raw."""
+    norm = weights.get("norm") or {"mean": [0.0] * OBS_DIM,
+                                   "var": [1.0] * OBS_DIM,
+                                   "epsilon": 1e-8, "clip_obs": 10.0}
+    robot_src = ROBOT_TEMPLATE \
+        .replace("__ROBOT_ID__", _single_quoted_ts(robot_id)) \
+        .replace("__ROBOT_NAME__", _single_quoted_ts(robot_name)) \
+        .replace("__LOADOUT__", json.dumps(loadout_obj)) \
+        .replace("__ACTION_DIMS__", json.dumps(ACTION_DIMS)) \
+        .replace("__OBS_DIM__", str(OBS_DIM)) \
+        .replace("__WEIGHTS__", json.dumps([l for l in weights["layers"]])) \
+        .replace("__ACTIVATION__", weights["activation"]) \
+        .replace("__NORM_MEAN__", json.dumps(norm["mean"])) \
+        .replace("__NORM_VAR__", json.dumps(norm["var"])) \
+        .replace("__NORM_EPS__", repr(float(norm["epsilon"]))) \
+        .replace("__NORM_CLIP__", repr(float(norm["clip_obs"]))) \
+        .replace("__DEFAULT_STRAT__", str(default_strat)) \
+        .replace("{OBS_BUILDER}", builder)
+    # The template above is written with doubled braces; collapse to real TS.
+    return robot_src.replace("{{", "{").replace("}}", "}")
+
+
+def resolve_default_strat(bandit_path: str | None) -> int:
+    """Default strategy arm for an export.
+
+    No bandit path means arm 0. An explicit bandit path that does not
+    exist raises ``FileNotFoundError`` -- it must never silently fall
+    back to arm 0, because the caller asked for that file's arm.
+    """
+    if not bandit_path:
+        return 0
+    if not os.path.exists(bandit_path):
+        raise FileNotFoundError(
+            f"bandit file does not exist: {bandit_path} "
+            f"(pass a valid --bandit path, or omit --bandit to "
+            f"default to strategy arm 0)"
+        )
+    from .bandit import StrategyBandit
+    return StrategyBandit(bandit_path).overall_best()
+
+
+def build_provenance(model_path: str, vecnormalize_path: str | None,
+                     bandit_path: str | None, default_strat: int) -> dict:
+    """Provenance dict embedded in the exported weights JSON.
+
+    Consumers (bridge policy opponent, verify_node.mjs, robot
+    template) read only obs_dim/action_dims/activation/norm/layers
+    and ignore unknown keys, so this additive key is safe.
+    """
+    return {
+        "model": model_path,
+        "vecnormalize": vecnormalize_path,
+        "bandit": bandit_path,
+        "default_strategy_arm": int(default_strat),
+        "exported_at": datetime.datetime.now(
+            datetime.timezone.utc).isoformat(),
+    }
+
+
+def _write_temp(directory: str, text: str, suffix: str) -> str:
+    """Write ``text`` to a new temp file in ``directory``; return its path."""
+    fd, tmp_path = tempfile.mkstemp(dir=directory or ".",
+                                    prefix=".tmp_export_", suffix=suffix)
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+    return tmp_path
+
+
+def _atomic_write_text(path: str, text: str) -> None:
+    """Write ``text`` to ``path`` atomically (temp in same dir + replace)."""
+    directory = os.path.dirname(path)
+    if directory:
+        os.makedirs(directory, exist_ok=True)
+    tmp_path = _write_temp(directory, text, suffix=".tmp")
+    try:
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def _atomic_write_json(path: str, obj) -> None:
+    """Write ``obj`` as JSON to ``path`` atomically."""
+    _atomic_write_text(path, json.dumps(obj))
+
+
+def write_verified_export(weights: dict, out_prefix: str, verify_fn,
+                          robot_src: str | None = None) -> tuple[str, str | None]:
+    """Publish a verified export atomically; return (weights, robot) paths.
+
+    The weights JSON is written to a temp file in the same directory
+    as ``<out_prefix>_weights.json`` and ``verify_fn(temp_path)`` is
+    run against it. Only on success are the weights (and the robot
+    ``.ts``, if ``robot_src`` is given) published via ``os.replace``.
+    On any failure the temp files are removed, no new final file is
+    left behind, a pre-existing final file is not clobbered, and the
+    error propagates. ``verify_fn`` may be ``None`` to skip checks.
+    """
+    directory = os.path.dirname(out_prefix)
+    if directory:
+        os.makedirs(directory, exist_ok=True)
+    weights_path = out_prefix + "_weights.json"
+    robot_path = out_prefix + ".ts" if robot_src is not None else None
+    tmp_weights = _write_temp(directory, json.dumps(weights),
+                              suffix="_weights.json")
+    tmp_robot = None
+    try:
+        if verify_fn is not None:
+            verify_fn(tmp_weights)
+        if robot_src is not None:
+            tmp_robot = _write_temp(directory, robot_src, suffix=".ts")
+        os.replace(tmp_weights, weights_path)
+        tmp_weights = None
+        if tmp_robot is not None:
+            os.replace(tmp_robot, robot_path)
+            tmp_robot = None
+    finally:
+        for tmp in (tmp_weights, tmp_robot):
+            if tmp is not None:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+    return weights_path, robot_path
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", required=True)
@@ -431,40 +614,50 @@ def main() -> None:
     ap.add_argument("--robot-name", default="RL PPO")
     ap.add_argument("--loadout", default='{"overdrive": 2, "trigger": 2, "plating": 2}')
     ap.add_argument("--vecnormalize", default=None,
-                    help="path to vecnormalize.pkl; defaults to <model_dir>/vecnormalize.pkl")
+                    help="path to VecNormalize .pkl; default is the file "
+                         "paired with --model (model.zip -> vecnormalize.pkl, "
+                         "best_roster.zip -> best_roster_vecnormalize.pkl, "
+                         "anchor_model.zip -> anchor_vecnormalize.pkl, "
+                         "other stems -> <stem>_vecnormalize.pkl)")
+    ap.add_argument("--allow-missing-vecnormalize", action="store_true",
+                    help="export without observation normalization if no "
+                         "paired VecNormalize file is found (only for "
+                         "models trained without normalization; an "
+                         "explicit --vecnormalize that is missing "
+                         "still fails)")
     ap.add_argument("--node", default="node",
                     help="node binary for the Node.js numeric check")
     ap.add_argument("--bandit", default=None,
                     help="path to strategy_bandit.json; the overall-best arm "
-                         "is baked in as the default strategy (default: 0)")
+                         "is baked in as the default strategy (default: 0; "
+                         "a missing explicit path fails)")
     args = ap.parse_args()
 
-    default_strat = 0
-    if args.bandit and os.path.exists(args.bandit):
-        from .bandit import StrategyBandit
-        default_strat = StrategyBandit(args.bandit).overall_best()
+    # Fail fast, before loading the model or writing anything: a
+    # missing explicit bandit / VecNormalize path, or a checkpoint
+    # whose paired VecNormalize file is missing, must not silently
+    # fall back to arm 0 / generic / raw observations.
+    default_strat = resolve_default_strat(args.bandit)
+    if args.bandit:
         print(f"default strategy arm {default_strat} from {args.bandit}")
+    vn_path = resolve_vecnormalize(
+        args.model, explicit=args.vecnormalize,
+        allow_missing=args.allow_missing_vecnormalize)
 
     model = PPO.load(args.model)
-    vn_path = args.vecnormalize
-    if vn_path is None:
-        cand = os.path.join(os.path.dirname(os.path.abspath(args.model)),
-                            "vecnormalize.pkl")
-        vn_path = cand if os.path.exists(cand) else None
     norm = load_norm(vn_path)
     if norm is None:
-        print("WARNING: no VecNormalize stats found — exporting without "
-              "obs normalization (policy will misbehave if trained normalized)")
+        print("WARNING: no VecNormalize stats -- exporting without "
+              "obs normalization (--allow-missing-vecnormalize)")
     else:
         print(f"loaded VecNormalize stats from {vn_path}")
     weights = extract_weights(model, norm=norm)
-
-    weights_path = args.out + "_weights.json"
-    with open(weights_path, "w") as f:
-        json.dump(weights, f)
-    print(f"wrote {weights_path}")
-
-    verify(weights, model, weights_path, node_bin=args.node)
+    weights["provenance"] = build_provenance(
+        args.model, vn_path, args.bandit, default_strat)
+    print(f"provenance: model={args.model} vecnormalize={vn_path} "
+          f"bandit={args.bandit} "
+          f"default_strategy_arm={default_strat} "
+          f"exported_at={weights['provenance']['exported_at']}")
 
     # Inline the obs builder from the bridge template for a self-contained file.
     # Brace-balanced extraction (the function contains nested blocks).
@@ -550,29 +743,18 @@ def main() -> None:
         print(f"inlined BULLET_SPEED={bullet_speed} from {const_path}")
     builder = header + f"const BULLET_SPEED = {bullet_speed};\n" + lead_fn + "\n\n" + builder
 
-    norm = weights.get("norm") or {"mean": [0.0] * OBS_DIM,
-                                       "var": [1.0] * OBS_DIM,
-                                       "epsilon": 1e-8, "clip_obs": 10.0}
-    robot_src = ROBOT_TEMPLATE \
-        .replace("__ROBOT_ID__", args.robot_id) \
-        .replace("__ROBOT_NAME__", args.robot_name) \
-        .replace("__LOADOUT__", args.loadout) \
-        .replace("__ACTION_DIMS__", json.dumps(ACTION_DIMS)) \
-        .replace("__OBS_DIM__", str(OBS_DIM)) \
-        .replace("__WEIGHTS__", json.dumps([l for l in weights["layers"]])) \
-        .replace("__ACTIVATION__", weights["activation"]) \
-        .replace("__NORM_MEAN__", json.dumps(norm["mean"])) \
-        .replace("__NORM_VAR__", json.dumps(norm["var"])) \
-        .replace("__NORM_EPS__", repr(float(norm["epsilon"]))) \
-        .replace("__NORM_CLIP__", repr(float(norm["clip_obs"]))) \
-        .replace("__DEFAULT_STRAT__", str(default_strat)) \
-        .replace("{OBS_BUILDER}", builder)
-    # The template above is written with doubled braces; collapse to real TS.
-    robot_src = robot_src.replace("{{", "{").replace("}}", "}")
+    robot_src = build_robot_source(weights, args.robot_id, args.robot_name,
+                                   loadout_obj, default_strat, builder)
 
-    robot_path = args.out + ".ts"
-    with open(robot_path, "w") as f:
-        f.write(robot_src)
+    # Verify against a temp weights file first; publish both outputs
+    # atomically only on success, so a failed verify leaves no new
+    # (plausible but wrong) weights or robot file behind.
+    weights_path, robot_path = write_verified_export(
+        weights, args.out,
+        lambda tmp_path: verify(weights, model, tmp_path,
+                                node_bin=args.node),
+        robot_src=robot_src)
+    print(f"wrote {weights_path}")
     print(f"wrote {robot_path} "
           f"({os.path.getsize(robot_path) / 1024:.0f} KB)")
     print("To use in RobotArena: copy into src/robots/, add to registry.ts "
