@@ -556,3 +556,236 @@ def test_sample_realistic_obs_events_actually_exercised():
                for o in frames)
     assert any(o[FOE_BASE] == 0.0 and o[FOE_BASE + 8] == 0.0
                for o in frames)
+
+
+# -- evaluate(): one env/venv reused across bots and episodes -------------
+#
+# evaluate() used to build a fresh RobotArenaEnv (spawning a Node
+# bridge) and reload the VecNormalize pickle for every episode. These
+# tests monkeypatch the names imported into rl.evaluate with counting
+# fakes -- no bridge, no real model, no real pickle -- and pin the
+# hoisted construction: one env, one DummyVecEnv, at most one
+# VecNormalize.load, opponent switched via the sampler at reset time,
+# and exactly one close even when an episode raises.
+
+
+def _install_evaluate_fakes(monkeypatch, script, fail_on_step=None):
+    """Replace rl.evaluate's PPO/env/venv names with counting fakes.
+
+    ``script`` is a flat list of (outcome, reward, tick) per episode in
+    evaluation order; each fake episode finishes in one step.
+    """
+    import rl.evaluate as eval_mod
+
+    state = {
+        "ppo_load": 0, "env_count": 0, "venv_count": 0,
+        "vecnorm_load": 0, "env_close": 0, "venv_close": 0,
+        "vecnorm_close": 0, "step_calls": 0, "outcome_idx": 0,
+        "reset_bots": [], "envs": [], "venvs": [], "wrappers": [],
+        "script": list(script),
+    }
+
+    class FakeEnv:
+        def __init__(self, opponent_sampler=None, arena=None,
+                     loadout=None):
+            state["env_count"] += 1
+            self.opponent_sampler = opponent_sampler
+            self.arena = arena
+            self.loadout = loadout
+            state["envs"].append(self)
+
+        def close(self):
+            state["env_close"] += 1
+
+    class FakeDummyVecEnv:
+        def __init__(self, factories):
+            state["venv_count"] += 1
+            self.env = factories[0]()
+            state["venvs"].append(self)
+
+        def reset(self):
+            state["reset_bots"].append(
+                self.env.opponent_sampler(None)["bot"])
+            return np.zeros((1, 2), dtype=np.float32)
+
+        def step(self, action):
+            state["step_calls"] += 1
+            if state["step_calls"] == fail_on_step:
+                raise RuntimeError("boom")
+            outcome, reward, tick = state["script"][state["outcome_idx"]]
+            state["outcome_idx"] += 1
+            return (np.zeros((1, 2), dtype=np.float32),
+                    np.array([reward]), np.array([True]),
+                    [{"reward/outcome": outcome, "tick": tick}])
+
+        def close(self):
+            state["venv_close"] += 1
+
+    class FakeVecNormalize:
+        def __init__(self, venv):
+            self.venv = venv
+            self.training = True
+            self.norm_reward = True
+
+        @classmethod
+        def load(cls, path, venv):
+            state["vecnorm_load"] += 1
+            state["vecnorm_path"] = path
+            wrapper = cls(venv)
+            state["wrappers"].append(wrapper)
+            return wrapper
+
+        def reset(self):
+            return self.venv.reset()
+
+        def step(self, action):
+            return self.venv.step(action)
+
+        def close(self):
+            state["vecnorm_close"] += 1
+
+    class FakeModel:
+        def predict(self, obs, deterministic=True):
+            return np.zeros((1, 2), dtype=np.float32), None
+
+    class FakePPO:
+        @staticmethod
+        def load(path):
+            state["ppo_load"] += 1
+            state["model_path"] = path
+            return FakeModel()
+
+    monkeypatch.setattr(eval_mod, "PPO", FakePPO)
+    monkeypatch.setattr(eval_mod, "RobotArenaEnv", FakeEnv)
+    monkeypatch.setattr(eval_mod, "DummyVecEnv", FakeDummyVecEnv)
+    monkeypatch.setattr(eval_mod, "VecNormalize", FakeVecNormalize)
+    return eval_mod, state
+
+
+def _expected_elos(per_bot_outcomes):
+    """Independently replay the Elo formula over scripted outcomes."""
+    agent = 1200.0
+    per_bot = {}
+    for bot, outcomes in per_bot_outcomes:
+        bot_elo = 1200.0
+        for outcome in outcomes:
+            if outcome == "none":
+                outcome = "draw"
+            score = {"win": 1.0, "draw": 0.5, "loss": 0.0}[outcome]
+            ea = 1.0 / (1.0 + 10 ** ((bot_elo - agent) / 400.0))
+            agent, bot_elo = (agent + 32.0 * (score - ea),
+                              bot_elo + 32.0 * ((1 - score) - (1 - ea)))
+        per_bot[bot] = round(bot_elo, 1)
+    return round(agent, 1), per_bot
+
+
+def test_evaluate_reuses_one_env_venv_and_vecnorm(monkeypatch, tmp_path):
+    vecnorm = tmp_path / "vecnormalize.pkl"
+    vecnorm.write_bytes(b"")  # existence guard only; never unpickled
+    bots = ["alpha", "beta", "gamma"]
+    episodes = 4
+    per_bot = [
+        ("alpha", [("win", 1.0, 10), ("win", 3.0, 20),
+                   ("loss", -1.0, 30), ("none", 0.5, 40)]),
+        ("beta", [("loss", -2.0, 5), ("draw", 0.0, 15),
+                  ("win", 2.0, 25), ("loss", -2.0, 35)]),
+        ("gamma", [("none", 0.0, 100), ("none", 0.0, 200),
+                   ("win", 4.0, 300), ("win", 2.0, 400)]),
+    ]
+    script = [ep for _, eps in per_bot for ep in eps]
+    eval_mod, state = _install_evaluate_fakes(monkeypatch, script)
+
+    results = eval_mod.evaluate(
+        "model.zip", str(vecnorm), bots, episodes, "open",
+        {"overdrive": 2})
+
+    assert state["ppo_load"] == 1
+    assert state["env_count"] == 1
+    assert state["venv_count"] == 1
+    assert state["vecnorm_load"] == 1
+    assert state["vecnorm_path"] == str(vecnorm)
+    assert state["envs"][0].arena == "open"
+    assert state["envs"][0].loadout == {"overdrive": 2}
+    wrapper = state["wrappers"][0]
+    assert wrapper.training is False
+    assert wrapper.norm_reward is False
+    # Every explicit reset saw the bot whose episodes were running.
+    assert state["reset_bots"] == [
+        bot for bot in bots for _ in range(episodes)]
+    assert state["vecnorm_close"] == 1
+    assert state["venv_close"] == 0
+    assert state["env_close"] == 0
+
+    agent_elo, bot_elos = _expected_elos(
+        [(bot, [outcome for outcome, _, _ in eps])
+         for bot, eps in per_bot])
+    assert list(results) == ["model", "bots", "agent_elo"]
+    assert results["model"] == "model.zip"
+    assert list(results["bots"]) == bots
+    assert results["agent_elo"] == agent_elo
+    expected = {
+        #            win   loss  draw  mean_r  mean_t
+        "alpha": (0.50, 0.25, 0.25, 0.875, 25.0),
+        "beta": (0.25, 0.50, 0.25, -0.5, 20.0),
+        "gamma": (0.50, 0.00, 0.50, 1.5, 250.0),
+    }
+    for bot, (wr, lr, dr, mean_r, mean_t) in expected.items():
+        got = results["bots"][bot]
+        assert list(got) == ["win_rate", "loss_rate", "draw_rate",
+                             "mean_ep_reward", "mean_ep_ticks", "elo"]
+        assert got == {"win_rate": wr, "loss_rate": lr, "draw_rate": dr,
+                       "mean_ep_reward": mean_r, "mean_ep_ticks": mean_t,
+                       "elo": bot_elos[bot]}
+
+
+def test_evaluate_closes_once_when_step_raises(monkeypatch, tmp_path):
+    vecnorm = tmp_path / "vecnormalize.pkl"
+    vecnorm.write_bytes(b"")
+    script = [("win", 1.0, 10)] * 6
+    eval_mod, state = _install_evaluate_fakes(
+        monkeypatch, script, fail_on_step=3)
+
+    with pytest.raises(RuntimeError, match="boom"):
+        eval_mod.evaluate("model.zip", str(vecnorm), ["a", "b"], 3,
+                          "open", {})
+
+    assert state["env_count"] == 1
+    assert state["venv_count"] == 1
+    assert state["vecnorm_load"] == 1
+    assert state["vecnorm_close"] == 1
+    assert state["venv_close"] == 0
+    assert state["env_close"] == 0
+
+
+def test_evaluate_without_vecnorm_reuses_one_env(monkeypatch):
+    script = [("win", 1.0, 10), ("loss", -1.0, 20),
+              ("draw", 0.0, 30), ("win", 2.0, 40)]
+    eval_mod, state = _install_evaluate_fakes(monkeypatch, script)
+
+    results = eval_mod.evaluate("model.zip", None, ["a", "b"], 2,
+                                "open", {})
+
+    assert state["env_count"] == 1
+    assert state["venv_count"] == 1
+    assert state["vecnorm_load"] == 0
+    assert state["venv_close"] == 1
+    assert state["env_close"] == 0
+    assert state["reset_bots"] == ["a", "a", "b", "b"]
+    assert list(results["bots"]) == ["a", "b"]
+
+
+def test_evaluate_empty_bots_constructs_nothing(monkeypatch, tmp_path):
+    vecnorm = tmp_path / "vecnormalize.pkl"
+    vecnorm.write_bytes(b"")
+    eval_mod, state = _install_evaluate_fakes(monkeypatch, [])
+
+    results = eval_mod.evaluate("model.zip", str(vecnorm), [], 4,
+                                "open", {})
+
+    assert state["env_count"] == 0
+    assert state["venv_count"] == 0
+    assert state["vecnorm_load"] == 0
+    assert state["venv_close"] == 0
+    assert state["vecnorm_close"] == 0
+    assert results == {"model": "model.zip", "bots": {},
+                       "agent_elo": BASE_ELO}

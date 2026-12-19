@@ -50,49 +50,69 @@ def evaluate(model_path: str, vecnorm_path: str | None, bots: list[str],
     model = PPO.load(model_path)
     results: dict = {"model": model_path, "bots": {}}
     agent_elo = BASE_ELO
-    for bot in bots:
-        wins = losses = draws = 0
-        ep_rewards: list[float] = []
-        ep_ticks: list[int] = []
-        bot_elo = BASE_ELO
-        for ep in range(episodes):
+    # Build one env/venv for the whole call: each RobotArenaEnv spawns
+    # a Node bridge subprocess and each VecNormalize.load reloads the
+    # pickle, so per-episode construction would pay both costs
+    # bots * episodes times. The env reads its opponent from the
+    # sampler at reset time, so switching bots is just updating the
+    # mutable cell the sampler reads before each bot's episodes.
+    current: dict = {"bot": bots[0] if bots else None}
+    env = None
+    venv = None
+    try:
+        if bots and episodes > 0:
             env = RobotArenaEnv(
-                opponent_sampler=lambda rng, b=bot: {"bot": b},
+                opponent_sampler=lambda rng: {"bot": current["bot"]},
                 arena=arena, loadout=loadout)
             venv = DummyVecEnv([lambda: env])
             if vecnorm_path:
                 venv = VecNormalize.load(vecnorm_path, venv)
                 venv.training = False
                 venv.norm_reward = False
-            obs = venv.reset()
-            done = False
-            ep_reward = 0.0
-            while not done:
-                action, _ = model.predict(obs, deterministic=deterministic)
-                obs, reward, done, infos = venv.step(action)
-                ep_reward += float(np.asarray(reward).flat[0])
-                if done:
-                    # A time-cap ("none") is a draw, not a KeyError.
-                    outcome = infos[0].get("reward/outcome", "none")
-                    if outcome == "none":
-                        outcome = "draw"
-                    score = {"win": 1.0, "draw": 0.5, "loss": 0.0}[outcome]
-                    agent_elo, bot_elo = elo_update(agent_elo, bot_elo, score)
-                    wins += outcome == "win"
-                    losses += outcome == "loss"
-                    draws += outcome == "draw"
-                    ep_rewards.append(ep_reward)
-                    ep_ticks.append(int(infos[0].get("tick", 0)))
+        for bot in bots:
+            current["bot"] = bot
+            wins = losses = draws = 0
+            ep_rewards: list[float] = []
+            ep_ticks: list[int] = []
+            bot_elo = BASE_ELO
+            for ep in range(episodes):
+                obs = venv.reset()
+                done = False
+                ep_reward = 0.0
+                while not done:
+                    action, _ = model.predict(
+                        obs, deterministic=deterministic)
+                    obs, reward, done, infos = venv.step(action)
+                    ep_reward += float(np.asarray(reward).flat[0])
+                    if done:
+                        # A time-cap ("none") is a draw, not a KeyError.
+                        outcome = infos[0].get("reward/outcome", "none")
+                        if outcome == "none":
+                            outcome = "draw"
+                        score = {"win": 1.0, "draw": 0.5,
+                                 "loss": 0.0}[outcome]
+                        agent_elo, bot_elo = elo_update(
+                            agent_elo, bot_elo, score)
+                        wins += outcome == "win"
+                        losses += outcome == "loss"
+                        draws += outcome == "draw"
+                        ep_rewards.append(ep_reward)
+                        ep_ticks.append(int(infos[0].get("tick", 0)))
+            n = episodes
+            results["bots"][bot] = {
+                "win_rate": wins / n, "loss_rate": losses / n,
+                "draw_rate": draws / n,
+                "mean_ep_reward": float(np.mean(ep_rewards)),
+                "mean_ep_ticks": float(np.mean(ep_ticks)),
+                "elo": round(bot_elo, 1),
+            }
+            print(f"{bot:>12}: W{wins:>3} L{losses:>3} D{draws:>3} "
+                  f"win={wins / n:5.2f} elo={bot_elo:7.1f}", flush=True)
+    finally:
+        if venv is not None:
             venv.close()
-        n = episodes
-        results["bots"][bot] = {
-            "win_rate": wins / n, "loss_rate": losses / n, "draw_rate": draws / n,
-            "mean_ep_reward": float(np.mean(ep_rewards)),
-            "mean_ep_ticks": float(np.mean(ep_ticks)),
-            "elo": round(bot_elo, 1),
-        }
-        print(f"{bot:>12}: W{wins:>3} L{losses:>3} D{draws:>3} "
-              f"win={wins / n:5.2f} elo={bot_elo:7.1f}", flush=True)
+        elif env is not None:
+            env.close()
     results["agent_elo"] = round(agent_elo, 1)
     print(f"agent elo: {agent_elo:.1f} (pool baseline {BASE_ELO})", flush=True)
     return results
