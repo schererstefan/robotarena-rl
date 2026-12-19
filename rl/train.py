@@ -27,6 +27,7 @@ from .bandit import BANDIT_FILENAME, StrategyBandit
 from .env import ACTION_DIMS, OBS_DIM, RobotArenaEnv
 from .export_ts import export_weights, norm_from_vecnormalize
 from .league import League
+from .resume_config import resolve_config_path, validate_resume_dir
 
 
 # ---------------------------------------------------------------------------
@@ -407,14 +408,35 @@ def linear_schedule(initial: float):
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--config", default="configs/ppo_1v1.yaml")
+    ap.add_argument("--config", default=None,
+                    help="training config YAML (default: the resumed "
+                         "run's saved config.yaml when --resume has one, "
+                         "else configs/ppo_1v1.yaml; explicit --config "
+                         "always wins)")
     ap.add_argument("--timesteps", type=int, default=None)
     ap.add_argument("--resume", default=None,
-                    help="run dir to resume (loads model.zip + vecnormalize.pkl)")
+                    help="run dir to resume (loads model.zip + "
+                         "vecnormalize.pkl; reuses its saved config.yaml "
+                         "unless --config is given)")
     ap.add_argument("--name", default=None, help="override run name")
     args = ap.parse_args()
 
-    with open(args.config) as f:
+    # Fail fast on a bad resume dir, before loading config or spawning
+    # envs/bridges (a missing model.zip used to surface only at load).
+    resume_error = validate_resume_dir(args.resume)
+    if resume_error:
+        ap.error(resume_error)
+
+    config_path, config_source = resolve_config_path(args.config,
+                                                     args.resume)
+    print(f"config: {config_path} ({config_source})", flush=True)
+    if args.resume and config_source == "default":
+        print(f"WARNING: resuming {args.resume} with no saved config.yaml "
+              f"and no --config given -- falling back to {config_path}; "
+              f"pass --config if this run used a different recipe",
+              flush=True)
+
+    with open(config_path) as f:
         cfg = yaml.safe_load(f)
 
     ppo_cfg = cfg["ppo"]
