@@ -78,7 +78,7 @@ pytest tests/ -q             # pure tests (no bridge needed)
 ```
 
 Full run: `./scripts/train.sh` (10M steps per `configs/ppo_1v1.yaml`).
-Resume: `./scripts/train.sh --resume runs/<run> --timesteps 20000000`.
+Resume: `./scripts/train.sh --resume runs/<run> --timesteps 20000000` (resume reuses the run's saved `config.yaml` unless `--config` is passed).
 
 Evaluate: `.venv/bin/python -m rl.evaluate --model runs/<run>/model.zip`
 Export a browser-ready robot (exports are build outputs, not committed —
