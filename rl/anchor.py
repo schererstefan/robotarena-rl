@@ -20,7 +20,9 @@ re-normalized with the *anchor* stats before the anchor forward pass:
 
 Written against stable_baselines3==2.9.0: train() is copied verbatim from
 that version with the anchor term added. Re-verify against the installed
-SB3 source before upgrading the dependency.
+SB3 source before upgrading the dependency. EXPECTED_SB3_VERSION and
+_check_sb3_version() below enforce this at import time and in
+_setup_model().
 """
 from __future__ import annotations
 
@@ -31,6 +33,31 @@ from stable_baselines3.common.utils import explained_variance
 from torch.nn import functional as F
 
 from .safe_pickle import load_vecnormalize_stats
+
+# Must match the stable-baselines3 pin in requirements.txt: AnchorKLPPO
+# copies SB3 2.9.0's PPO.train() verbatim (see below), so the two must
+# move together.
+EXPECTED_SB3_VERSION = "2.9.0"
+
+
+def _check_sb3_version() -> None:
+    """Raise RuntimeError if the installed SB3 is not the copied version."""
+    import stable_baselines3
+
+    installed = stable_baselines3.__version__
+    if installed != EXPECTED_SB3_VERSION:
+        raise RuntimeError(
+            f"SB3 version mismatch: installed {installed!r}, "
+            f"expected {EXPECTED_SB3_VERSION!r}. "
+            "rl/anchor.py contains a verbatim copy of SB3 2.9.0's "
+            "PPO.train() with the anchor KL term added. "
+            "Re-verify that copy against the new SB3 source and update "
+            "the requirements.txt pin and EXPECTED_SB3_VERSION in "
+            "rl/anchor.py together before upgrading."
+        )
+
+
+_check_sb3_version()
 
 
 class AnchorKLPPO(PPO):
@@ -54,6 +81,7 @@ class AnchorKLPPO(PPO):
         super().__init__(*args, **kwargs)
 
     def _setup_model(self) -> None:
+        _check_sb3_version()
         super()._setup_model()
         # (Re)load the frozen anchor. Always reload from the configured path
         # so a model.zip saved by a previous AnchorKLPPO run can never leak
