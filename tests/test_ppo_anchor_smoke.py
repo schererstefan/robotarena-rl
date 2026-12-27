@@ -28,7 +28,9 @@ import sys
 
 import numpy as np
 import pytest
+import stable_baselines3
 import torch as th
+import rl.anchor
 from stable_baselines3 import PPO
 from stable_baselines3.common.logger import KVWriter, Logger
 from stable_baselines3.common.vec_env import DummyVecEnv
@@ -167,3 +169,21 @@ def test_anchor_kl_ppo_learn_smoke(monkeypatch, tmp_path):
         assert np.all(action < np.asarray(ACTION_DIMS))
     finally:
         vec_env.close()
+
+
+def test_sb3_version_guard_passes_with_installed_version():
+    """Real SB3 must satisfy the verbatim-copy guard."""
+    assert stable_baselines3.__version__ == rl.anchor.EXPECTED_SB3_VERSION
+    rl.anchor._check_sb3_version()  # must not raise
+
+
+def test_sb3_version_guard_rejects_mismatch(monkeypatch):
+    """A monkeypatched __version__ must trip the guard with a clear error."""
+    monkeypatch.setattr(stable_baselines3, "__version__", "9.9.9")
+    with pytest.raises(RuntimeError) as excinfo:
+        rl.anchor._check_sb3_version()
+    msg = str(excinfo.value)
+    assert "9.9.9" in msg
+    assert rl.anchor.EXPECTED_SB3_VERSION in msg
+    lowered = msg.lower()
+    assert "re-verify" in lowered or "verbatim" in lowered
