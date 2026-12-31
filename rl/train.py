@@ -400,6 +400,21 @@ def make_env_fn(rank: int, cfg: dict, run_dir: str):
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
+def _validate_lr_schedule(value: str) -> str:
+    """Fail fast on an unknown lr_schedule.
+
+    Any value other than "linear"/"constant" previously fell through
+    at the application sites below to mean constant LR, so a typo like
+    "linar" silently trained at a fixed rate. Returning the value
+    lets main() hold a single validated source for both sites.
+    """
+    if value not in ("linear", "constant"):
+        raise ValueError(
+            f"invalid lr_schedule {value!r}: "
+            f"expected 'linear' or 'constant'")
+    return value
+
+
 def linear_schedule(initial: float):
     def _schedule(progress_remaining: float) -> float:
         return progress_remaining * initial
@@ -440,6 +455,7 @@ def main() -> None:
         cfg = yaml.safe_load(f)
 
     ppo_cfg = cfg["ppo"]
+    lr_schedule = _validate_lr_schedule(ppo_cfg.get("lr_schedule", "linear"))
     n_envs = cfg["env"].get("n_envs", 8)
     n_steps = ppo_cfg.get("n_steps", 2048)
     total_timesteps = args.timesteps or cfg["training"]["total_timesteps"]
@@ -499,7 +515,6 @@ def main() -> None:
                              vec_env_cls=vec_env_cls)
 
     lr = ppo_cfg.get("learning_rate", 3e-4)
-    lr_schedule = ppo_cfg.get("lr_schedule", "linear")
     policy_kwargs = dict(
         net_arch=tuple(ppo_cfg.get("net_arch", [256, 256])),
         activation_fn=th.nn.Tanh,

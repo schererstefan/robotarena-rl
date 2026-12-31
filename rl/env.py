@@ -72,7 +72,6 @@ BRIDGE_TERMINATE_TIMEOUT = _env_float("ROBOTARENA_BRIDGE_TERMINATE_TIMEOUT", 3.0
 _STDERR_TAIL_MAXLEN = 200  # bridge stderr lines retained for diagnostics
 _MAX_BRIDGE_LINE_CHARS = 1_000_000  # replies are a few KB; cap runaway lines
 
-_INTENT_KEYS = ["throttle", "turn", "towerTurn", "fire", "charge", "dash", "emp"]
 # Boolean ability action indices (for the diversity bonus).
 _ABILITY_IDX = {4: "charge", 5: "dash", 6: "emp"}
 
@@ -191,12 +190,34 @@ class RobotArenaEnv(gym.Env):
         loadout: dict | None = None,
         reward_weights: dict | None = None,
         bridge_path: str | None = None,
-        max_episode_ticks: int = 11400,
         bandit_path: str | None = None,
         bandit_mode: str = "ucb",
         fixed_arm: int = 0,
     ):
         super().__init__()
+        # Fail fast on misconfiguration, before the bridge-path
+        # existence check / any bridge spawn / bandit construction: a
+        # typo'd bandit_mode would otherwise silently fall through to
+        # UCB, and a misspelled reward_weights key would be silently
+        # ignored by the merge below, training on defaults.
+        if bandit_mode not in ("ucb", "best", "fixed"):
+            raise ValueError(
+                f"invalid bandit_mode {bandit_mode!r}: "
+                f"expected one of 'ucb', 'best', 'fixed'")
+        if reward_weights is not None:
+            unknown = [k for k in reward_weights if k not in DEFAULT_WEIGHTS]
+            if unknown:
+                raise ValueError(
+                    f"unknown reward_weights key(s) {unknown}: "
+                    f"expected a subset of {sorted(DEFAULT_WEIGHTS)}")
+            for _key, _value in reward_weights.items():
+                if (isinstance(_value, (bool, np.bool_))
+                        or not isinstance(
+                            _value, (int, float, np.integer, np.floating))
+                        or not _math.isfinite(float(_value))):
+                    raise ValueError(
+                        f"invalid reward_weights[{_key!r}] = {_value!r}: "
+                        f"must be a finite real number")
         self.action_space = spaces.MultiDiscrete(ACTION_DIMS)
         self.observation_space = spaces.Box(low=-3.0, high=3.0, shape=(OBS_DIM,),
                                             dtype=np.float32)
@@ -206,7 +227,6 @@ class RobotArenaEnv(gym.Env):
         self._weights = dict(DEFAULT_WEIGHTS)
         if reward_weights:
             self._weights.update(reward_weights)
-        self._max_episode_ticks = max_episode_ticks
         self._lock = threading.Lock()
         # Strategy conditioning (Pluto lesson #4). bandit_mode: "ucb" (train
         # workers), "best" (eval: argmax win-rate arm), "fixed" (fixed_arm).
